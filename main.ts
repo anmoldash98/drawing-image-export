@@ -2,10 +2,12 @@ import { App, FileView, Notice, Plugin, PluginSettingTab, Setting, TFile } from 
 import type { SettingDefinitionControl } from 'obsidian'
 
 type Format = 'svg' | 'png'
-type Preferences = Record<Format, boolean>
+type Background = 'transparent' | 'light' | 'dark'
+type Preferences = Record<Format, boolean> & { background: Background }
 
 const formats = ['svg', 'png'] as const
-const settingsDescription = 'Requires the tldraw plugin. Exports the visible page when a drawing in a focused tab saves.'
+const backgroundOptions = { transparent: 'Transparent', light: 'Light', dark: 'Dark' }
+const settingsDescription = 'Requires the tldraw plugin. Exports the current page when an open drawing saves.'
 
 // The installed tldraw plugin owns the editor. Keep the unofficial interface small.
 interface DrawingEditor {
@@ -13,14 +15,14 @@ interface DrawingEditor {
   getContainer(): HTMLElement
   getCurrentPageId(): string
   getCurrentPageShapeIds(): ReadonlySet<string>
-  toImage(ids: string[], options: { format: Format; background: boolean }): Promise<{ blob: Blob }>
+  toImage(ids: string[], options: { format: Format; background: boolean; darkMode?: boolean }): Promise<{ blob: Blob }>
 }
 
 type LoadedPluginRegistry = {
   plugins?: { getPlugin?(id: string): { currTldrawEditor?: unknown } | undefined }
 }
 
-function findEditor(app: App, file: TFile): DrawingEditor | undefined {
+function getFocusedEditor(app: App): DrawingEditor | undefined {
   const editor = (app as App & LoadedPluginRegistry).plugins?.getPlugin?.('tldraw')?.currTldrawEditor
   if (typeof editor !== 'object' || !editor) return
   const candidate = editor as Partial<DrawingEditor>
@@ -32,36 +34,53 @@ function findEditor(app: App, file: TFile): DrawingEditor | undefined {
     typeof candidate.toImage !== 'function'
   ) return
 
-  const container = candidate.getContainer()
-  if (!container.isConnected) return
-  let matchesFile = false
-  app.workspace.iterateAllLeaves(({ view }) => {
-    if (view instanceof FileView && view.file === file && view.contentEl.contains(container)) {
-      matchesFile = true
-    }
-  })
-  if (matchesFile) return candidate as DrawingEditor
+  return candidate as DrawingEditor
 }
 
-type Job = {
+type OpenDrawing = {
   editor: DrawingEditor
+  view: FileView
+}
+
+type RememberedDrawing = {
+  editor: WeakRef<DrawingEditor>
+  view: WeakRef<FileView>
+}
+
+function isOpenDrawing(file: TFile, { editor, view }: OpenDrawing): boolean {
+  if (view.file !== file || editor.isDisposed) return false
+  const container = editor.getContainer()
+  return container.isConnected && view.contentEl.contains(container)
+}
+
+type Job = OpenDrawing & {
   sourcePath: string
   page: string
 }
 
 export default class DrawingImageExport extends Plugin {
-  settings: Preferences = { svg: false, png: false }
+  settings: Preferences = { svg: false, png: false, background: 'transparent' }
+  private readonly openDrawings = new WeakMap<TFile, RememberedDrawing>()
   private readonly pending = new Map<TFile, Job>()
   private readonly exporting = new Set<TFile>()
   private unloaded = false
 
   async onload() {
     const saved = (await this.loadData()) as Partial<Preferences> | null
-    this.settings = { svg: saved?.svg === true, png: saved?.png === true }
+    this.settings = {
+      svg: saved?.svg === true,
+      png: saved?.png === true,
+      background: isBackground(saved?.background) ? saved.background : 'transparent',
+    }
     this.addSettingTab(new ExportSettings(this.app, this))
+    this.watchEditorFocus()
     this.registerEvent(this.app.vault.on('modify', (entry) => {
-      if (entry instanceof TFile && (entry.extension === 'md' || entry.extension === 'tldr')) {
-        this.queue(entry)
+      if (
+        (this.settings.svg || this.settings.png) &&
+        entry instanceof TFile && (entry.extension === 'md' || entry.extension === 'tldr')
+      ) {
+        const drawing = this.findOpenDrawing(entry)
+        if (drawing) this.queue(entry, drawing)
       }
     }))
   }
@@ -71,11 +90,66 @@ export default class DrawingImageExport extends Plugin {
     this.pending.clear()
   }
 
-  private queue(file: TFile) {
-    if (!this.settings.svg && !this.settings.png) return
-    const editor = findEditor(this.app, file)
+  private watchEditorFocus() {
+    const { workspace } = this.app
+    const remember = () => this.rememberFocusedDrawing()
+    const documents = new Set<Document>()
+    const attach = (doc: Document) => {
+      if (documents.has(doc)) return
+      documents.add(doc)
+      // Capture the editor before tldraw clears its reference on a click away.
+      doc.addEventListener('pointerdown', remember, true)
+      doc.addEventListener('keydown', remember, true)
+      doc.addEventListener('focusin', remember)
+    }
+    const detach = (doc: Document) => {
+      documents.delete(doc)
+      doc.removeEventListener('pointerdown', remember, true)
+      doc.removeEventListener('keydown', remember, true)
+      doc.removeEventListener('focusin', remember)
+    }
+    attach(workspace.containerEl.ownerDocument)
+    workspace.iterateAllLeaves((leaf) => attach(leaf.view.containerEl.ownerDocument))
+    this.registerEvent(workspace.on('window-open', (_, win) => attach(win.document)))
+    this.registerEvent(workspace.on('window-close', (_, win) => detach(win.document)))
+    this.registerEvent(workspace.on('active-leaf-change', remember))
+    this.register(() => {
+      for (const doc of documents) detach(doc)
+    })
+    remember()
+  }
+
+  private rememberFocusedDrawing() {
+    const editor = getFocusedEditor(this.app)
     if (!editor) return
-    this.pending.set(file, { editor, sourcePath: file.path, page: editor.getCurrentPageId() })
+    const container = editor.getContainer()
+    if (!container.isConnected) return
+    this.app.workspace.iterateAllLeaves(({ view }) => {
+      if (view instanceof FileView && view.file && view.getViewType() === 'tldraw-view' &&
+          view.contentEl.contains(container)) {
+        const previous = this.openDrawings.get(view.file)
+        if (previous?.editor.deref() !== editor || previous.view.deref() !== view) {
+          this.openDrawings.set(view.file, { editor: new WeakRef(editor), view: new WeakRef(view) })
+        }
+      }
+    })
+  }
+
+  private findOpenDrawing(file: TFile): OpenDrawing | undefined {
+    this.rememberFocusedDrawing()
+    const remembered = this.openDrawings.get(file)
+    const editor = remembered?.editor.deref()
+    const view = remembered?.view.deref()
+    if (editor && view && isOpenDrawing(file, { editor, view })) return { editor, view }
+    this.openDrawings.delete(file)
+  }
+
+  private queue(file: TFile, drawing: OpenDrawing) {
+    this.pending.set(file, {
+      ...drawing,
+      sourcePath: file.path,
+      page: drawing.editor.getCurrentPageId(),
+    })
     if (!this.exporting.has(file)) void this.drain(file)
   }
 
@@ -92,12 +166,13 @@ export default class DrawingImageExport extends Plugin {
     }
   }
 
-  private async exportPage(file: TFile, { editor, sourcePath, page }: Job) {
+  private async exportPage(file: TFile, job: Job) {
+    const { editor, sourcePath, page } = job
     const isCurrent = () =>
       !this.unloaded &&
       !this.pending.has(file) &&
       this.app.vault.getFileByPath(sourcePath) === file &&
-      findEditor(this.app, file) === editor &&
+      isOpenDrawing(file, job) &&
       editor.getCurrentPageId() === page
 
     for (const format of formats) {
@@ -106,9 +181,14 @@ export default class DrawingImageExport extends Plugin {
       const path = `${sourcePath}.${format}`
       try {
         const ids = [...editor.getCurrentPageShapeIds()]
+        const background = this.settings.background
         const blob = ids.length
-          ? (await editor.toImage(ids, { format, background: false })).blob
-          : await blankImage(format)
+          ? (await editor.toImage(ids, {
+            format,
+            background: background !== 'transparent',
+            ...(background === 'transparent' ? {} : { darkMode: background === 'dark' }),
+          })).blob
+          : await blankImage(format, background)
         const contents = await blob.arrayBuffer()
         // Keep existing export checksums available after the plugin ID rename.
         const key = `drawing-image-export:export:${path}`
@@ -150,10 +230,22 @@ class ExportSettings extends PluginSettingTab {
     control: { type: 'toggle', key: format },
   }))
 
+  private readonly backgroundControl: SettingDefinitionControl<'background'> = {
+    name: 'Export background',
+    desc: 'Choose the background included in exported images.',
+    control: {
+      type: 'dropdown',
+      key: 'background',
+      options: backgroundOptions,
+      defaultValue: 'transparent',
+    },
+  }
+
   override getSettingDefinitions() {
     return [
       { name: 'Drawing export', desc: settingsDescription, searchable: false },
       ...this.exportControls,
+      this.backgroundControl,
     ]
   }
 
@@ -172,7 +264,22 @@ class ExportSettings extends PluginSettingTab {
             await this.companion.saveData(this.companion.settings)
           }))
     }
+    new Setting(this.containerEl)
+      .setName(this.backgroundControl.name)
+      .setDesc(this.backgroundControl.desc ?? '')
+      .addDropdown((dropdown) => dropdown
+        .addOptions(backgroundOptions)
+        .setValue(this.companion.settings.background)
+        .onChange(async (background) => {
+          if (!isBackground(background)) return
+          this.companion.settings.background = background
+          await this.companion.saveData(this.companion.settings)
+        }))
   }
+}
+
+function isBackground(value: unknown): value is Background {
+  return value === 'transparent' || value === 'light' || value === 'dark'
 }
 
 async function hash(contents: ArrayBuffer): Promise<string> {
@@ -180,13 +287,22 @@ async function hash(contents: ArrayBuffer): Promise<string> {
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
-function blankImage(format: Format): Promise<Blob> {
+function blankImage(format: Format, background: Background): Promise<Blob> {
+  const color = background === 'light' ? '#f9fafb' : background === 'dark' ? 'hsl(240, 5%, 6.5%)' : undefined
   if (format === 'svg') {
-    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
+    const rect = color ? `<rect width="1" height="1" fill="${color}"/>` : ''
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">${rect}</svg>`
     return Promise.resolve(new Blob([svg], { type: 'image/svg+xml' }))
   }
   const canvas = createEl('canvas')
   canvas.width = canvas.height = 1
+  if (color) {
+    const context = canvas.getContext('2d')
+    if (context) {
+      context.fillStyle = color
+      context.fillRect(0, 0, 1, 1)
+    }
+  }
   return new Promise((resolve, reject) => {
     canvas.toBlob((blob) => {
       if (blob) resolve(blob)

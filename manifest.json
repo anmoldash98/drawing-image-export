@@ -1,9 +1,9 @@
 {
   "id": "drawing-image-export",
   "name": "Automated Drawing Exporter",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "minAppVersion": "1.10.0",
-  "description": "Automatically export tldraw drawings as SVG and PNG.",
+  "description": "Automatically export tldraw drawings as SVG and PNG with background presets.",
   "author": "Anmol Dash",
   "authorUrl": "https://github.com/anmoldash98",
   "isDesktopOnly": true
